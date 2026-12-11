@@ -371,10 +371,40 @@ def setup_ollama_remote(a, model):
 
 
 # ---------- Paperspace ----------
+def env_var(name):
+    """A variable from this process, else from the Windows user/system environment in the registry
+    (set after Goose started, so not inherited by it)."""
+    if os.environ.get(name):
+        return os.environ[name].strip()
+    import winreg
+    for hive, path in ((winreg.HKEY_CURRENT_USER, r"Environment"),
+                       (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+        try:
+            with winreg.OpenKey(hive, path) as k:
+                v = str(winreg.QueryValueEx(k, name)[0]).strip()
+                if v:
+                    return v
+        except OSError:
+            pass
+    return None
+
+
+_PS_KEY = {}
+
+
 def ps_key(ask=True):
-    key = cred_read(PS_CRED)
-    if key or not ask:
-        return key
+    if "k" in _PS_KEY:
+        return _PS_KEY["k"]
+    for source, key in (("переменная PAPERSPACE_API_KEY", env_var("PAPERSPACE_API_KEY")),
+                        ("Диспетчер учётных данных Windows", cred_read(PS_CRED))):
+        if key:
+            if not re.fullmatch(r"[A-Za-z0-9._-]{16,200}", key):
+                fail(f"ключ Paperspace из источника «{source}» имеет неверный формат")
+            log.append(f"ключ Paperspace взят: {source}")
+            _PS_KEY["k"] = key
+            return key
+    if not ask:
+        return None
     key = ask_secret("Ключ Paperspace API", "Вставьте API-ключ Paperspace\n(console.paperspace.com → Team settings → API keys).\n"
                                             "Он сохранится в Диспетчере учётных данных Windows и не попадёт в чат.")
     if not re.fullmatch(r"[A-Za-z0-9._-]{16,200}", key):
@@ -382,6 +412,7 @@ def ps_key(ask=True):
     ps_api("GET", "/machines?limit=1", key=key)        # fails with a clear message on a wrong key
     cred_write(PS_CRED, "paperspace", key)
     log.append("ключ Paperspace сохранён в Диспетчере учётных данных Windows")
+    _PS_KEY["k"] = key
     return key
 
 
@@ -1012,7 +1043,7 @@ WantedBy=timers.target
 
 def install_idle_watchdog(a, mid, idle_hours):
     """Root-only watchdog on the machine. The Paperspace key travels in the SSH stdin, never in argv."""
-    key = cred_read(PS_CRED)
+    key = ps_key(ask=False)
     if not re.fullmatch(r"[A-Za-z0-9._-]{16,200}", key or "") or not re.fullmatch(r"[A-Za-z0-9]{4,40}", mid):
         fail("нет ключа Paperspace или неверный id машины — сторож не установлен")
     service, timer = WATCHDOG_UNITS.split("===TIMER===\n")
