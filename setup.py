@@ -347,6 +347,23 @@ def remote_root_prefix(a):
     return "sudo -S -p '' ", pw
 
 
+def ensure_gpu_driver(a, prefix, pw):
+    """Plain Ubuntu has no NVIDIA driver: Ollama's installer adds it, but it loads only after a reboot."""
+    has_gpu = ssh(a, "lspci 2>/dev/null | grep -qi nvidia", check=False).returncode == 0
+    if not has_gpu or ssh(a, "nvidia-smi -L", check=False).returncode == 0:
+        return
+    say("• Драйвер NVIDIA установлен, перезагружаю сервер, чтобы он заработал (1–3 минуты) …")
+    ssh(a, f"{prefix}reboot", check=False, stdin=(pw + "\n") if pw else None, timeout=30)
+    time.sleep(20)
+    for _ in range(30):
+        if ssh(a, "nvidia-smi -L", check=False).returncode == 0:
+            log.append("драйвер NVIDIA работает, видеокарта видна")
+            return
+        time.sleep(10)
+    warn.append("Видеокарта на сервере не определилась (nvidia-smi не работает): модель будет работать на CPU, "
+                "очень медленно. Проверьте драйвер командой nvidia-smi на сервере.")
+
+
 def setup_ollama_remote(a, model):
     if not a.ssh_target:
         fail("для удалённого сервера нужен ssh_target вида user@host (можно user@host:порт)")
@@ -367,10 +384,11 @@ def setup_ollama_remote(a, model):
         r = ssh(a, f"curl -fsSL https://ollama.com/install.sh -o /tmp/ollama-install.sh && "
                    f"{prefix}sh /tmp/ollama-install.sh; rc=$?; rm -f /tmp/ollama-install.sh; exit $rc",
                 timeout=1800, check=False, stdin=(pw + "\n") if pw else None)
-        del pw
         if r.returncode != 0:
             fail("установка Ollama на сервере не удалась:\n" + (r.stderr or r.stdout).strip()[-800:])
         log.append(f"Ollama установлена на {a.ssh_target}")
+        ensure_gpu_driver(a, prefix, pw)
+        del pw
     say(f"• Загружаю модель {model} на сервер (может занять время) …")
     ssh(a, f"ollama pull '{model}'", timeout=7200)        # model is pattern-checked: no quotes inside
     log.append(f"Ollama на {a.ssh_target}: модель {model} готова")
@@ -429,7 +447,11 @@ def norm(label):
     return re.sub(r"[^a-z0-9]", "", label.lower())
 
 
-def ps_pick_template():
+def ps_templates():
+    """Plain Ubuntu templates, best first (22.04, then newer, then older).
+
+    ML-in-a-Box is skipped on purpose: it is offered only on A100-80G / H100, so preferring it
+    would hide every cheap GPU. Ollama's installer adds the NVIDIA driver on plain Ubuntu itself."""
     items, after = [], None
     for _ in range(10):
         page = ps_api("GET", "/os-templates?limit=120" + (f"&after={after}" if after else ""))
@@ -437,27 +459,34 @@ def ps_pick_template():
         after = page.get("nextPage")
         if not page.get("hasMore") or not after:
             break
+    def plain_ubuntu(t):
+        text = (t.get("name", "") + " " + t.get("operatingSystemLabel", "")).lower()
+        return "ubuntu" in text and not re.search(r"ml.?in.?a.?box|machine learning", text)
     def score(t):
-        n = t.get("name", "").lower()
-        return (("ml-in-a-box" in n or "ml in a box" in n) * 4 + ("22.04" in n) * 2 + ("ubuntu" in n), n)
-    linux = [t for t in items if "ubuntu" in t.get("name", "").lower()]
-    if not linux:
-        fail("в Paperspace не найден ни один шаблон Ubuntu")
-    return max(linux, key=score)
+        n = (t.get("name", "") + " " + t.get("operatingSystemLabel", "")).lower()
+        return ("22.04" in n) * 4 + ("24.04" in n) * 3 + ("20.04" in n) * 2 + ("server" in n)
+    tpls = sorted((t for t in items if plain_ubuntu(t)), key=score, reverse=True)
+    if not tpls:
+        fail("в Paperspace не найден ни один шаблон обычного Ubuntu")
+    return tpls
 
 
-def ps_candidates(template, need_gb):
-    avail = {norm(m["machineTypeLabel"]): m["machineTypeLabel"]
-             for m in template.get("availableMachineTypes", []) if m.get("isAvailable")}
+def ps_candidates(templates, need_gb):
+    """Cheapest fitting machines; each row carries the best plain-Ubuntu template that offers it."""
+    avail = {}                                          # norm(label) -> (real label, template)
+    for t in templates:                                 # templates come best first: keep the first offer
+        for m in t.get("availableMachineTypes", []):
+            if m.get("isAvailable"):
+                avail.setdefault(norm(m["machineTypeLabel"]), (m["machineTypeLabel"], t))
     rows = []
     for label, n, vram, price, exact in PS_CATALOG:
-        real = avail.get(norm(label))
-        if real and n * vram >= need_gb:
-            rows.append({"label": real, "gpus": n, "vram": vram, "total": n * vram, "price": price, "exact": exact,
-                         "spare": n * vram - need_gb})
+        hit = avail.get(norm(label))
+        if hit and n * vram >= need_gb:
+            rows.append({"label": hit[0], "template": hit[1], "gpus": n, "vram": vram, "total": n * vram,
+                         "price": price, "exact": exact})
     # cheapest first; on equal price the one with more memory (longer context, room to grow)
     rows.sort(key=lambda r: (r["price"], -r["total"]))
-    return rows[:10], sorted(avail.values())
+    return rows[:10], {k: v for k, v in avail.items()}
 
 
 def ps_choose_window(rows, model, need_gb, hours, pub_key):
@@ -512,18 +541,19 @@ def local_pub_key():
 def setup_paperspace(a, model, size_gb):
     need = size_gb * 1.2 + 2                     # weights + KV cache / CUDA overhead
     ps_key()
-    tpl = ps_pick_template()
-    rows, avail = ps_candidates(tpl, need)
-    say(f"• Шаблон ОС: {tpl.get('name')}  |  нужно видеопамяти ≈ {need:.0f} ГБ")
+    rows, avail = ps_candidates(ps_templates(), need)
+    names = ", ".join(sorted(v[0] for v in avail.values()))
+    say(f"• Нужно видеопамяти ≈ {need:.0f} ГБ")
     if a.machine_type != "auto":
-        if norm(a.machine_type) not in {norm(x) for x in avail}:
-            fail(f"тип машины {a.machine_type} недоступен. Доступны: {', '.join(avail)}")
+        hit = avail.get(norm(a.machine_type))
+        if not hit:
+            fail(f"тип машины {a.machine_type} недоступен на обычном Ubuntu. Доступны: {names}")
         row = next((r for r in rows if norm(r["label"]) == norm(a.machine_type)), None) or \
-            {"label": a.machine_type, "price": None, "total": None}
+            {"label": hit[0], "template": hit[1], "price": None, "total": None}
     else:
         if not rows:
             fail(f"нет доступной машины с ≥ {need:.0f} ГБ видеопамяти. Возьмите квантование поменьше "
-                 f"(например :Q4_K_M) или модель меньше. Доступны: {', '.join(avail)}")
+                 f"(например :Q4_K_M) или модель меньше. Доступны: {names}")
         say("\nЛучшие варианты под эту модель:")
         for i, r in enumerate(rows, 1):
             say(f"  {i:>2}. {r['label']:<12} {r['total']:>3} ГБ  {'≈' if not r['exact'] else ''}${r['price']:.2f}/ч")
@@ -531,7 +561,9 @@ def setup_paperspace(a, model, size_gb):
         row = ps_choose_window(rows, model, need, a.auto_shutdown, local_pub_key())
         if not row:
             fail("создание машины отменено — ничего не создано и не оплачено")
-    disk = next(d for d in PS_DISKS if d >= max(size_gb * 2 + 40, tpl.get("defaultSizeGb") or 50))
+    tpl = row["template"]
+    say(f"• Шаблон ОС: {tpl.get('name')}")
+    disk = next(d for d in PS_DISKS if d >= max(size_gb * 1.5 + 30, tpl.get("defaultSizeGb") or 50))
     name = "goose-" + re.sub(r"[^a-z0-9]+", "-", model.split("/")[-1].lower()).strip("-")[:30] + \
         datetime.datetime.now().strftime("-%m%d%H%M")
     say(f"• Создаю машину {row['label']} ({disk} ГБ диска, регион {a.region}) …")
