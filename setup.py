@@ -98,9 +98,6 @@ class CREDENTIAL(ctypes.Structure):
                 ("TargetAlias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR)]
 
 
-GOOSE_CRED_TARGET, GOOSE_CRED_USER = "secrets.goose", "secrets"   # keyring-rs: "<user>.<service>"
-
-
 def cred_read(target):
     """Text of a generic Windows credential (UTF-16, as keyring-rs stores it), or None."""
     adv = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -121,22 +118,6 @@ def cred_write(target, user, text):
                    Persist=2, UserName=user)          # 1 = GENERIC, 2 = LOCAL_MACHINE persist
     if not ctypes.WinDLL("advapi32", use_last_error=True).CredWriteW(ctypes.byref(c), 0):
         fail("не удалось сохранить ключ в Диспетчер учётных данных Windows")
-
-
-def goose_secrets_read():
-    raw = cred_read(GOOSE_CRED_TARGET)
-    if raw is None:
-        return {}
-    try:
-        return json.loads(raw)
-    except Exception:
-        fail("хранилище секретов Goose в неизвестном формате — введите ключ вручную в Settings → Providers")
-
-
-def goose_secret_set(name, value):
-    data = goose_secrets_read()
-    data[name] = value
-    cred_write(GOOSE_CRED_TARGET, GOOSE_CRED_USER, json.dumps(data))
 
 
 # ---------- Claude ----------
@@ -160,50 +141,30 @@ def claude_logged_in():
         return False
 
 
-def set_claude_settings(model, effort):
+def set_claude_model(model):
     s = json.loads(CLAUDE_SETTINGS.read_text(encoding="utf-8")) if CLAUDE_SETTINGS.exists() else {}
     backup(CLAUDE_SETTINGS)
-    s["model"], s["effortLevel"] = model, effort
-    for v in (s.get("modelSettings") or {}).values():   # per-model values override the global one
-        if isinstance(v, dict) and "effortLevel" in v:
-            v["effortLevel"] = effort
+    s["model"] = model
     CLAUDE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
     CLAUDE_SETTINGS.write_text(json.dumps(s, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    log.append(f"Claude Code: модель {model}, effort {effort}")
+    log.append(f"Claude Code: модель {model}")
 
 
 def setup_claude(a):
-    if a.access == "subscription":
-        ensure_npm_tool("claude", "@anthropic-ai/claude-code")
-        ensure_npm_tool("claude-agent-acp", "@agentclientprotocol/claude-agent-acp")
-        set_claude_settings(a.model, a.effort)
-        logged = claude_logged_in()
-        if not logged:
-            warn.append("Вход в аккаунт Claude не выполнен: откройте терминал, выполните `claude` "
-                        "и войдите через аккаунт Claude (это делается в браузере, ключ не нужен).")
-        return "claude-acp", "current", {
-            "Провайдер в Goose": "Claude Code (ACP)  [claude-acp]",
-            "Модель в Goose": "current  (берётся из настроек Claude Code)",
-            "Модель Claude": a.model, "Уровень рассуждения": a.effort,
-            "Вход в аккаунт Claude": "выполнен ✅" if logged else "НЕ выполнен ❗",
-        }, {}
-    conn = {"Провайдер в Goose": "Anthropic  [anthropic]", "Модель": a.model,
-            "Адрес API": "https://api.anthropic.com"}
-    if a.connect == "yes":
-        if "ANTHROPIC_API_KEY" in goose_secrets_read():
-            conn["API-ключ"] = "уже сохранён в Goose (не менялся)"
-        else:
-            key = ask_secret("Ключ Anthropic", "Вставьте API-ключ Anthropic (sk-ant-…).\n"
-                             "Он сохранится в Диспетчере учётных данных Windows и не попадёт в чат.")
-            if not re.fullmatch(r"sk-ant-[A-Za-z0-9_-]{20,300}", key):
-                fail("это не похоже на ключ Anthropic (должен начинаться с sk-ant-)")
-            goose_secret_set("ANTHROPIC_API_KEY", key)
-            del key
-            conn["API-ключ"] = "сохранён в Диспетчере учётных данных Windows ✅"
-            log.append("ключ Anthropic сохранён в хранилище Goose")
-    else:
-        conn["API-ключ"] = "не вводился (агент не подключается). При подключении: Settings → Providers → Anthropic"
-    return "anthropic", a.model, conn, {}
+    """Claude by subscription through Claude Code (ACP): no API key involved."""
+    ensure_npm_tool("claude", "@anthropic-ai/claude-code")
+    ensure_npm_tool("claude-agent-acp", "@agentclientprotocol/claude-agent-acp")
+    set_claude_model(a.model)
+    logged = claude_logged_in()
+    if not logged:
+        warn.append("Вход в аккаунт Claude не выполнен: откройте терминал, выполните `claude` "
+                    "и войдите через аккаунт Claude (это делается в браузере, ключ не нужен).")
+    return "claude-acp", "current", {
+        "Провайдер в Goose": "Claude Code (ACP)  [claude-acp]",
+        "Модель в Goose": "current  (берётся из настроек Claude Code)",
+        "Модель Claude": a.model,
+        "Вход в аккаунт Claude": "выполнен ✅" if logged else "НЕ выполнен ❗",
+    }, {}
 
 
 # ---------- model name ----------
@@ -1142,30 +1103,6 @@ def verify_goose(provider, model):
         warn.append("проверочный запрос не прошёл: " + re.sub(r"sk-ant-\S+", "sk-ant-***", out.strip())[-400:])
 
 
-def install_usage_tools():
-    dst = HOME / "goose-effort/server.js"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(KIT / "extension/server.js", dst)
-    yaml, cfg = goose_cfg_load()
-    ext = cfg.get("extensions") or {}
-    if "efforttokens" not in ext:
-        backup(GOOSE_CFG)
-        ext["efforttokens"] = {"enabled": True, "type": "stdio", "name": "Effort & Tokens",
-                               "description": "Уровень рассуждения Claude и расход токенов",
-                               "cmd": "node", "args": [str(dst)], "envs": {}, "env_keys": [],
-                               "timeout": 60, "cwd": None, "bundled": None}
-        cfg["extensions"] = ext
-        goose_cfg_save(yaml, cfg)
-    log.append("расширение Goose «Effort & Tokens» подключено")
-    pdst = HOME / ".claude/local-plugins/usage-line"
-    shutil.copytree(KIT / "plugin/usage-line", pdst, dirs_exist_ok=True)
-    run(["claude", "plugin", "marketplace", "add", str(pdst)], timeout=120, check=False, quiet=True)
-    r = run(["claude", "plugin", "install", "usage-line@local-usage-line", "--scope", "user"],
-            timeout=120, check=False, quiet=True)
-    log.append("плагин строки «5ч %» установлен" if r.returncode == 0 or "already" in (r.stdout + r.stderr)
-               else "плагин строки «5ч %»: не удалось установить, см. `claude plugin list`")
-
-
 def main():
     if len(sys.argv) == 3 and sys.argv[1] in ("--paperspace-stop", "--paperspace-delete"):
         return ps_action(sys.argv[1].rsplit("-", 1)[1], sys.argv[2])
@@ -1174,7 +1111,6 @@ def main():
     p = argparse.ArgumentParser(description="Goose setup kit  (also: --paperspace-stop ID | --paperspace-delete ID)")
     p.add_argument("--model", required=True, choices=CLAUDE_MODELS + OPEN_MODELS + ["huggingface"])
     p.add_argument("--hf-link", default="-")
-    p.add_argument("--access", default="subscription", choices=["subscription", "api-key"])
     p.add_argument("--server", default="local", choices=["local", "remote", "paperspace"])
     p.add_argument("--ssh-target", default="-")
     p.add_argument("--region", default="ny2", choices=["ny2", "ca1", "ams1"])
@@ -1183,9 +1119,7 @@ def main():
     p.add_argument("--idle-delete", default="2", choices=["1", "2", "4", "8", "off"])
     p.add_argument("--share", default="off", choices=["on", "off"])
     p.add_argument("--share-users", default="friend")
-    p.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     p.add_argument("--connect", default="no", choices=["yes", "no"])
-    p.add_argument("--usage-tools", default="no", choices=["yes", "no"])
     a = p.parse_args()
     a.ssh_target = "" if a.ssh_target == "-" else a.ssh_target
     if a.ssh_target and not SSH_RE.match(a.ssh_target):
@@ -1220,11 +1154,6 @@ def main():
         connect_goose(provider, gmodel, extra)
         if provider != "claude-acp":
             verify_goose(provider, gmodel)
-    if a.usage_tools == "yes":
-        if provider == "claude-acp":
-            install_usage_tools()
-        else:
-            warn.append("Инструменты «effort / 5ч %» работают только с Claude по подписке — пропущено.")
 
     say("\n=== ДАННЫЕ ДЛЯ ПОДКЛЮЧЕНИЯ ===")
     for k, v in conn.items():
