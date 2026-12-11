@@ -1,3 +1,6 @@
 __pycache__/
 *.zip
 *.bak-*
+.ipynb_checkpoints/
+untitled*
+*.ipynb
