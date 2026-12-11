@@ -1,0 +1,1 @@
+{ "name": "local-usage-line", "owner": { "name": "local" }, "plugins": [{ "name": "usage-line", "source": "./" }] }
