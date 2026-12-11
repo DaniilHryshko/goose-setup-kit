@@ -610,6 +610,405 @@ def setup_paperspace(a, model, size_gb):
     return provider, gmodel, conn, extra
 
 
+# ---------- Share: HTTPS proxy with per-person keys ----------
+SHARE_DIR = Path(os.environ.get("LOCALAPPDATA", HOME / "AppData/Local")) / "goose-setup-kit/shares"
+SHARE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+SHARE_AUTH_PY = r'''#!/usr/bin/env python3
+# goose-share token check for nginx auth_request: 200 + X-GK-User for a known key, else 401.
+# Only SHA-256 hashes of keys are stored; comparison is constant-time.
+import hashlib, hmac, http.server, json, os
+F = "/etc/goose-share/tokens.json"          # {"<sha256 hex>": "<name>"}
+C = {"m": None, "d": {}}
+def tokens():
+    try:
+        m = os.stat(F).st_mtime_ns
+        if m != C["m"]:
+            with open(F) as f:
+                C["d"] = {k: v for k, v in json.load(f).items() if len(k) == 64}
+            C["m"] = m
+    except Exception:
+        C["d"] = {}
+    return C["d"]
+class H(http.server.BaseHTTPRequestHandler):
+    def check(self):
+        a = self.headers.get("Authorization", "")
+        tok = a[7:].strip() if a[:7].lower() == "bearer " else ""
+        h = hashlib.sha256(tok.encode()).hexdigest()
+        user = None
+        for k, v in tokens().items():
+            if hmac.compare_digest(k, h) and tok:
+                user = v
+        self.send_response(200 if user else 401)
+        if user:
+            self.send_header("X-GK-User", user)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    do_GET = do_POST = do_HEAD = check
+    def log_message(self, *a):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", 9101), H).serve_forever()
+'''
+
+SHARE_AUTH_UNIT = '''[Unit]
+Description=goose-setup-kit share: key check
+After=network.target
+
+[Service]
+User=goose-share
+Group=goose-share
+ExecStart=/usr/bin/python3 -I /usr/local/lib/goose-share/auth.py
+Restart=always
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryMax=64M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
+'''
+
+SHARE_NGINX = r'''# goose-setup-kit: HTTPS proxy in front of Ollama
+limit_req_zone $binary_remote_addr zone=gk_ip:10m rate=120r/m;
+limit_req_zone $http_authorization zone=gk_tok:10m rate=30r/m;
+limit_conn_zone $http_authorization zone=gk_conn:10m;
+limit_req_status 429;
+limit_conn_status 429;
+log_format gk '$remote_addr $gk_user [$time_local] "$request" $status $body_bytes_sent $request_time';
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name __HOST__;
+    server_tokens off;
+    location /.well-known/acme-challenge/ { root /var/www/goose-acme; }
+    location / { return 301 https://$host$request_uri; }
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name __HOST__;
+    server_tokens off;
+
+    ssl_certificate     /etc/letsencrypt/live/__HOST__/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/__HOST__/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Cache-Control "no-store" always;
+
+    client_max_body_size 8m;
+    client_body_timeout 30s;
+    client_header_timeout 15s;
+    keepalive_timeout 30s;
+    send_timeout 600s;
+    access_log /var/log/nginx/goose-share.log gk;
+    limit_req zone=gk_ip burst=30 nodelay;
+
+    location = /_gk_auth {
+        internal;
+        proxy_pass http://127.0.0.1:9101;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Authorization $http_authorization;
+    }
+
+    # only model requests; everything else (pull, delete, create, copy, push, ...) is 404
+    location ~ ^/(v1/(chat/completions|completions|embeddings|models)|api/(chat|generate|embed|embeddings|tags))$ {
+        limit_except GET POST { deny all; }
+        auth_request /_gk_auth;
+        auth_request_set $gk_user $upstream_http_x_gk_user;
+        limit_req zone=gk_ip burst=30 nodelay;
+        limit_req zone=gk_tok burst=10 nodelay;
+        limit_conn gk_conn 4;
+        proxy_pass http://127.0.0.1:11434;
+        proxy_http_version 1.1;
+        proxy_set_header Host 127.0.0.1:11434;
+        proxy_set_header Authorization "";
+        proxy_set_header Origin "";
+        proxy_set_header X-Forwarded-For "";
+        proxy_hide_header X-GK-User;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+    }
+
+    location / { return 404; }
+}
+'''
+
+SHARE_INSTALL_SH = r'''set -eu
+export DEBIAN_FRONTEND=noninteractive
+step() { echo "GK_STEP $*"; }
+# refuse to touch a server that already serves other sites
+if [ -d /etc/nginx/sites-enabled ] && ls /etc/nginx/sites-enabled | grep -vqxE 'default|goose-share'; then
+  echo "GK_FAIL nginx на сервере уже обслуживает другие сайты — не трогаю его"; exit 3; fi
+if ss -ltnp 2>/dev/null | grep -E ':(80|443) ' | grep -vq nginx; then
+  echo "GK_FAIL порты 80/443 заняты другой программой"; exit 3; fi
+
+step packages
+apt-get -o DPkg::Lock::Timeout=600 update -qq
+apt-get -o DPkg::Lock::Timeout=600 install -y -qq nginx certbot fail2ban ufw unattended-upgrades python3 >/dev/null
+
+step firewall
+ufw default deny incoming >/dev/null
+ufw default allow outgoing >/dev/null
+ufw allow __SSHPORT__/tcp >/dev/null
+ufw allow 80/tcp >/dev/null
+ufw allow 443/tcp >/dev/null
+ufw --force enable >/dev/null
+
+step certificate
+install -d -m 755 /var/www/goose-acme
+rm -f /etc/nginx/sites-enabled/default
+cat > /etc/nginx/sites-available/goose-share <<'GKEOF'
+server {
+    listen 80;
+    listen [::]:80;
+    server_tokens off;
+    location /.well-known/acme-challenge/ { root /var/www/goose-acme; }
+    location / { return 404; }
+}
+GKEOF
+ln -sf /etc/nginx/sites-available/goose-share /etc/nginx/sites-enabled/goose-share
+nginx -t -q && systemctl reload nginx
+HOST=""
+for H in __HOSTS__; do
+  if certbot certonly --webroot -w /var/www/goose-acme -d "$H" --non-interactive --agree-tos \
+       --register-unsafely-without-email --quiet; then HOST="$H"; break; fi
+done
+[ -n "$HOST" ] || { echo "GK_FAIL не удалось получить HTTPS-сертификат (порт 80 закрыт снаружи или лимит Let's Encrypt)"; exit 4; }
+
+step key-check-service
+id goose-share >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin goose-share
+install -d -m 750 -o root -g goose-share /etc/goose-share
+install -d -m 755 /usr/local/lib/goose-share
+cat > /usr/local/lib/goose-share/auth.py <<'GKEOF'
+__AUTHPY__
+GKEOF
+chmod 644 /usr/local/lib/goose-share/auth.py
+cat > /etc/goose-share/tokens.json <<'GKEOF'
+__TOKENS__
+GKEOF
+chown root:goose-share /etc/goose-share/tokens.json; chmod 640 /etc/goose-share/tokens.json
+cat > /etc/systemd/system/goose-share-auth.service <<'GKEOF'
+__AUTHUNIT__
+GKEOF
+systemctl daemon-reload
+systemctl enable --now goose-share-auth.service >/dev/null 2>&1
+systemctl restart goose-share-auth.service
+
+step proxy
+cat > /etc/nginx/sites-available/goose-share <<'GKEOF'
+__NGINX__
+GKEOF
+sed -i "s/__HOST__/$HOST/g" /etc/nginx/sites-available/goose-share
+nginx -t -q && systemctl reload nginx
+
+step fail2ban
+cat > /etc/fail2ban/filter.d/goose-share.conf <<'GKEOF'
+[Definition]
+failregex = ^<HOST> \S* .*"[A-Z]+ [^"]*" (401|403) \d+
+GKEOF
+cat > /etc/fail2ban/jail.d/goose-share.conf <<'GKEOF'
+[goose-share]
+enabled  = true
+port     = http,https
+filter   = goose-share
+logpath  = /var/log/nginx/goose-share.log
+maxretry = 10
+findtime = 10m
+bantime  = 1h
+
+[sshd]
+enabled = true
+GKEOF
+touch /var/log/nginx/goose-share.log
+systemctl enable fail2ban >/dev/null 2>&1; systemctl restart fail2ban
+
+step ssh-hardening
+cat > /etc/ssh/sshd_config.d/00-goose-hardening.conf <<'GKEOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+GKEOF
+if sshd -t; then systemctl reload ssh 2>/dev/null || systemctl reload sshd; else rm -f /etc/ssh/sshd_config.d/00-goose-hardening.conf; fi
+
+step auto-updates
+printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' > /etc/apt/apt.conf.d/20auto-upgrades
+
+echo "GK_HOST=$HOST"
+'''
+
+
+def share_hosts(ip):
+    return [f"{ip.replace('.', '-')}.sslip.io", f"{ip}.nip.io"]
+
+
+def share_public_ip(a):
+    import ipaddress, socket
+    host = a.ssh_target.split("@", 1)[1].split(":")[0]
+    try:
+        ip = socket.gethostbyname(host)
+    except OSError:
+        fail(f"не удалось определить IP сервера {host}")
+    if not ipaddress.ip_address(ip).is_global:
+        fail(f"у сервера нет публичного IP ({ip}) — делиться моделью через интернет нельзя")
+    return ip
+
+
+def share_new_tokens(names):
+    import secrets, hashlib
+    out = []
+    for n in names:
+        tok = "gk_" + secrets.token_urlsafe(32)
+        out.append((n, tok, hashlib.sha256(tok.encode()).hexdigest()))
+    return out
+
+
+def share_state_path(host):
+    return SHARE_DIR / f"{host}.json"
+
+
+def share_push_tokens(a, users):
+    """users: {name: sha256}. Rewrites the server's hash file (picked up without a restart)."""
+    body = json.dumps({h: n for n, h in users.items()}, indent=1)
+    prefix, pw = remote_root_prefix(a)
+    cmd = (f"{prefix}sh -c 'cat > /etc/goose-share/tokens.json.new && chown root:goose-share "
+           f"/etc/goose-share/tokens.json.new && chmod 640 /etc/goose-share/tokens.json.new && "
+           f"mv /etc/goose-share/tokens.json.new /etc/goose-share/tokens.json'")
+    r = ssh(a, cmd, check=False, stdin=((pw + "\n") if pw else "") + body + "\n")
+    del pw
+    if r.returncode != 0:
+        fail("не удалось обновить ключи на сервере: " + (r.stderr or "").strip()[-300:])
+
+
+def share_show_window(url, model, issued):
+    """Keys for friends: shown once in a local window with copy buttons; never printed or saved."""
+    import tkinter as tk
+    root = tk.Tk()
+    root.title("Доступ к модели: ключи для людей")
+    root.attributes("-topmost", True)
+    tk.Label(root, justify="left", font=("Segoe UI", 10), text=(
+        f"Адрес: {url}\nМодель: {model}\n\nКаждому человеку — свой ключ. Передайте его лично (не в общий чат).\n"
+        "Ключи показываются ОДИН раз и нигде не сохраняются. Потеряли — выдайте новый.")).pack(padx=12, pady=10, anchor="w")
+    for name, tok, _ in issued:
+        f = tk.Frame(root); f.pack(fill="x", padx=12, pady=2)
+        tk.Label(f, text=f"{name}:", width=14, anchor="w", font=("Segoe UI", 10, "bold")).pack(side="left")
+        text = (f"Адрес (OpenAI-совместимый): {url}/v1\nКлюч: {tok}\nМодель: {model}\n"
+                f"Goose: Settings → Models → Configure providers → Add custom provider → "
+                f"тип OpenAI Compatible, адрес {url}/v1/chat/completions, ключ выше, модель {model}")
+        tk.Button(f, text="Скопировать доступ", command=lambda t=text: (root.clipboard_clear(), root.clipboard_append(t))
+                  ).pack(side="left")
+    tk.Button(root, text="Готово", command=root.destroy).pack(pady=10)
+    root.mainloop()
+
+
+def setup_share(a, model, names):
+    ip = share_public_ip(a)
+    issued = share_new_tokens(names)
+    tokens_json = json.dumps({h: n for n, _, h in issued}, indent=1)
+    port = a.ssh_target.partition(":")[2] or "22"
+    script = (SHARE_INSTALL_SH.replace("__SSHPORT__", port).replace("__HOSTS__", " ".join(share_hosts(ip)))
+              .replace("__AUTHPY__", SHARE_AUTH_PY.rstrip("\n")).replace("__AUTHUNIT__", SHARE_AUTH_UNIT.rstrip("\n"))
+              .replace("__NGINX__", SHARE_NGINX.rstrip("\n")).replace("__TOKENS__", tokens_json))
+    say("• Настраиваю защищённый доступ: HTTPS, ключи, файрвол, fail2ban (2–5 минут) …")
+    prefix, pw = remote_root_prefix(a)
+    r = ssh(a, f"{prefix}bash -s", check=False, timeout=1800, stdin=((pw + "\n") if pw else "") + script)
+    del pw, script
+    out = (r.stdout or "") + (r.stderr or "")
+    m = re.search(r"GK_HOST=([A-Za-z0-9.-]+)", out)
+    if r.returncode != 0 or not m:
+        reason = re.search(r"GK_FAIL (.+)", out)
+        steps = re.findall(r"GK_STEP (\S+)", out)
+        warn.append("Доступ для других НЕ открыт: " + (reason.group(1) if reason else
+                    f"ошибка на шаге «{steps[-1] if steps else '?'}»: {out.strip()[-300:]}"))
+        return {}
+    host = m.group(1)
+    url = f"https://{host}"
+    # verify from outside: no key -> 401, forbidden path -> 404, a real key -> 200
+    def probe(path, tok=None):
+        req = urllib.request.Request(url + path, headers={"Authorization": f"Bearer {tok}"} if tok else {})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return resp.status
+        except urllib.error.HTTPError as e:
+            return e.code
+        except Exception:
+            return None
+    checks = {"без ключа": probe("/v1/models"), "с ключом": probe("/v1/models", issued[0][1]),
+              "запрещённый /api/pull": probe("/api/pull", issued[0][1])}
+    good = checks == {"без ключа": 401, "с ключом": 200, "запрещённый /api/pull": 404}
+    (log if good else warn).append("проверка доступа снаружи: " + ", ".join(f"{k} → {v}" for k, v in checks.items())
+                                   + (" ✅" if good else " ❗ ожидалось 401 / 200 / 404"))
+    SHARE_DIR.mkdir(parents=True, exist_ok=True)
+    share_state_path(host).write_text(json.dumps({"ssh_target": a.ssh_target, "url": url, "model": model,
+                                                  "users": {n: h for n, _, h in issued}}, indent=1), encoding="utf-8")
+    log.append(f"доступ открыт для: {', '.join(names)} (ключи показаны в отдельном окне)")
+    say("• Ключи для людей — в открывшемся окне (показываются один раз) …")
+    share_show_window(url, model, issued)
+    del issued
+    me = KIT / "setup.py"
+    return {"Общий доступ": f"{url}/v1  (OpenAI-совместимый, только с ключом)",
+            "Выдать ключ ещё одному": f'python -I "{me}" --share-add <имя> --share-host {host}',
+            "Отозвать ключ": f'python -I "{me}" --share-revoke <имя> --share-host {host}',
+            "Кто имеет доступ": f'python -I "{me}" --share-list --share-host {host}'}
+
+
+def share_cli(argv):
+    p = argparse.ArgumentParser(prog="setup.py --share-…")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--share-add"); g.add_argument("--share-revoke"); g.add_argument("--share-list", action="store_true")
+    p.add_argument("--share-host", required=True)
+    o = p.parse_args(argv)
+    if not re.fullmatch(r"[A-Za-z0-9.-]{4,253}", o.share_host):
+        fail("неверный --share-host")
+    path = share_state_path(o.share_host)
+    if not path.exists():
+        fail(f"нет данных о доступе для {o.share_host} (ищу в {SHARE_DIR})")
+    st = json.loads(path.read_text(encoding="utf-8"))
+    a = argparse.Namespace(ssh_target=st["ssh_target"])
+    if o.share_list:
+        say(f"{st['url']} — доступ у: {', '.join(st['users']) or 'никого'}")
+        return
+    name = (o.share_add or o.share_revoke).lower()
+    if not SHARE_NAME_RE.match(name):
+        fail("имя: латиница в нижнем регистре, цифры, _ и -, до 32 символов")
+    if o.share_revoke:
+        if st["users"].pop(name, None) is None:
+            fail(f"у {name} нет ключа")
+        share_push_tokens(a, st["users"])
+        say(f"✔ Ключ {name} отозван. Доступ закрыт сразу.")
+    else:
+        if name in st["users"]:
+            fail(f"у {name} уже есть ключ — сначала отзовите его (--share-revoke {name})")
+        issued = share_new_tokens([name])
+        st["users"][name] = issued[0][2]
+        share_push_tokens(a, st["users"])
+        say(f"✔ Ключ для {name} создан — он в открывшемся окне.")
+        share_show_window(st["url"], st["model"], issued)
+    path.write_text(json.dumps(st, indent=1), encoding="utf-8")
+
+
 WATCHDOG_SH = r'''#!/bin/bash
 # goose-setup-kit idle watchdog: deletes this Paperspace machine after IDLE minutes without model requests.
 set -u
@@ -770,6 +1169,8 @@ def install_usage_tools():
 def main():
     if len(sys.argv) == 3 and sys.argv[1] in ("--paperspace-stop", "--paperspace-delete"):
         return ps_action(sys.argv[1].rsplit("-", 1)[1], sys.argv[2])
+    if len(sys.argv) > 1 and sys.argv[1] in ("--share-add", "--share-revoke", "--share-list", "--share-host"):
+        return share_cli(sys.argv[1:])
     p = argparse.ArgumentParser(description="Goose setup kit  (also: --paperspace-stop ID | --paperspace-delete ID)")
     p.add_argument("--model", required=True, choices=CLAUDE_MODELS + OPEN_MODELS + ["huggingface"])
     p.add_argument("--hf-link", default="-")
@@ -780,6 +1181,8 @@ def main():
     p.add_argument("--auto-shutdown", default="8", choices=["1", "8", "24", "168"])
     p.add_argument("--machine-type", default="auto")
     p.add_argument("--idle-delete", default="2", choices=["1", "2", "4", "8", "off"])
+    p.add_argument("--share", default="off", choices=["on", "off"])
+    p.add_argument("--share-users", default="friend")
     p.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     p.add_argument("--connect", default="no", choices=["yes", "no"])
     p.add_argument("--usage-tools", default="no", choices=["yes", "no"])
@@ -787,6 +1190,9 @@ def main():
     a.ssh_target = "" if a.ssh_target == "-" else a.ssh_target
     if a.ssh_target and not SSH_RE.match(a.ssh_target):
         fail("ssh_target должен быть вида user@host или user@host:порт")
+    share_names = list(dict.fromkeys(n.strip().lower() for n in a.share_users.split(",") if n.strip()))
+    if a.share == "on" and (not share_names or len(share_names) > 20 or not all(SHARE_NAME_RE.match(n) for n in share_names)):
+        fail("share_users: имена через запятую (латиница, цифры, _ и -), до 20 человек")
     if not re.fullmatch(r"auto|[A-Za-z0-9.+-]{2,30}", a.machine_type):
         fail("machine_type: auto или метка типа машины Paperspace, например A4000")
 
@@ -803,6 +1209,12 @@ def main():
             provider, gmodel, conn, extra = setup_ollama_remote(a, model)
         else:
             provider, gmodel, conn, extra = setup_ollama_local(a, model)
+
+    if a.share == "on":
+        if provider == "ollama" and a.server in ("remote", "paperspace"):
+            conn.update(setup_share(a, gmodel, share_names))
+        else:
+            warn.append("Общий доступ работает только для открытых моделей на сервере (remote / paperspace) — пропущено.")
 
     if a.connect == "yes":
         connect_goose(provider, gmodel, extra)
