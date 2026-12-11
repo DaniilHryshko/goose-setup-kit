@@ -35,6 +35,12 @@ parameters:
     default: "8"
     description: "Только для paperspace: через сколько часов машина выключится сама (защита от лишних трат)"
     options: ["1", "8", "24", "168"]
+  - key: idle_delete
+    input_type: select
+    requirement: optional
+    default: "2"
+    description: "Только для paperspace: удалить машину (с диском и моделью) через столько часов без запросов к модели; off — не удалять"
+    options: ["1", "2", "4", "8", "off"]
   - key: machine_type
     input_type: string
     requirement: optional
@@ -71,7 +77,7 @@ instructions: |
   1. Перед запуском проверь, что КАЖДОЕ значение ниже состоит только из символов
      A-Z a-z 0-9 . _ : / @ + - и не длиннее 200 символов:
      "{{ model }}" "{{ hf_link }}" "{{ server }}" "{{ ssh_target }}" "{{ region }}" "{{ auto_shutdown }}"
-     "{{ machine_type }}" "{{ access }}" "{{ effort }}" "{{ connect }}" "{{ usage_tools }}"
+     "{{ machine_type }}" "{{ idle_delete }}" "{{ access }}" "{{ effort }}" "{{ connect }}" "{{ usage_tools }}"
      Если хоть одно не подходит — ничего не запускай, ответь одной строкой
      «Недопустимые символы в параметрах, рецепт остановлен.» и закончи.
   2. Выполни РОВНО ОДНУ команду из запроса, один раз, без изменений. Никаких других команд.
@@ -88,4 +94,4 @@ prompt: |
   Выполни команду (правила из инструкций обязательны). Она скачивает закреплённую версию набора
   с GitHub, проверяет её отпечаток SHA-256 и только тогда запускает:
 
-  python -I -c "import hashlib,io,pathlib,runpy,sys,urllib.request,zipfile;V='v1.0.1';H='08dab9241e6d32567c8d98983fff412ead54ec7cd0e7a61b36c0db3373fff9a6';U='https://github.com/DaniilHryshko/goose-setup-kit/releases/download/'+V+'/goose-setup-kit.zip';d=pathlib.Path.home()/'.goose-setup-kit'/V;p=d/'goose-setup-kit'/'setup.py';b=None if p.is_file() else urllib.request.urlopen(U,timeout=120).read();ok=b is None or hashlib.sha256(b).hexdigest()==H;b and ok and zipfile.ZipFile(io.BytesIO(b)).extractall(d);(sys.stdout.reconfigure(encoding='utf-8'),print('ОСТАНОВЛЕНО: скачанный набор не совпал с отпечатком в рецепте (повреждён или подменён). Ничего не запущено.'),sys.exit(1)) if not ok else (sys.argv.__setitem__(0,str(p)),runpy.run_path(str(p),run_name='__main__'))" --model "{{ model }}" --hf-link "{{ hf_link }}" --server "{{ server }}" --ssh-target "{{ ssh_target }}" --region "{{ region }}" --auto-shutdown "{{ auto_shutdown }}" --machine-type "{{ machine_type }}" --access "{{ access }}" --effort "{{ effort }}" --connect "{{ connect }}" --usage-tools "{{ usage_tools }}"
+  python -I -c "import hashlib,io,pathlib,runpy,sys,urllib.request,zipfile;V='v1.0.2';H='653c669d39861f89411db54b4044aa2fe7938692476651a857221cc215596333';U='https://github.com/DaniilHryshko/goose-setup-kit/releases/download/'+V+'/goose-setup-kit.zip';d=pathlib.Path.home()/'.goose-setup-kit'/V;p=d/'goose-setup-kit'/'setup.py';b=None if p.is_file() else urllib.request.urlopen(U,timeout=120).read();ok=b is None or hashlib.sha256(b).hexdigest()==H;b and ok and zipfile.ZipFile(io.BytesIO(b)).extractall(d);(sys.stdout.reconfigure(encoding='utf-8'),print('ОСТАНОВЛЕНО: скачанный набор не совпал с отпечатком в рецепте (повреждён или подменён). Ничего не запущено.'),sys.exit(1)) if not ok else (sys.argv.__setitem__(0,str(p)),runpy.run_path(str(p),run_name='__main__'))" --model "{{ model }}" --hf-link "{{ hf_link }}" --server "{{ server }}" --ssh-target "{{ ssh_target }}" --region "{{ region }}" --auto-shutdown "{{ auto_shutdown }}" --machine-type "{{ machine_type }}" --idle-delete "{{ idle_delete }}" --access "{{ access }}" --effort "{{ effort }}" --connect "{{ connect }}" --usage-tools "{{ usage_tools }}"

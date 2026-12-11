@@ -599,12 +599,86 @@ def setup_paperspace(a, model, size_gb):
             break                                  # reachable (a missing key is handled by setup_ollama_remote)
         time.sleep(10)
     provider, gmodel, conn, extra = setup_ollama_remote(a, model)
+    watched = a.idle_delete != "off" and install_idle_watchdog(a, mid, a.idle_delete)
     conn.update({"Paperspace машина": f"{name}  (id {mid}, {row['label']})",
                  "Остановить (не платить за GPU)": f"python -I \"{KIT / 'setup.py'}\" --paperspace-stop {mid}",
                  "Удалить совсем": f"python -I \"{KIT / 'setup.py'}\" --paperspace-delete {mid}",
-                 "Автовыключение": f"через {a.auto_shutdown} ч после запуска"})
+                 "Автовыключение": f"через {a.auto_shutdown} ч после запуска",
+                 "Автоудаление": f"через {a.idle_delete} ч без запросов к модели (вместе с диском и моделью)"
+                                 if watched else "выключено"})
     warn.append("Пока машина Paperspace включена, идёт почасовая оплата. Выключенная машина платит только за диск.")
     return provider, gmodel, conn, extra
+
+
+WATCHDOG_SH = r'''#!/bin/bash
+# goose-setup-kit idle watchdog: deletes this Paperspace machine after IDLE minutes without model requests.
+set -u
+CONF="${GOOSE_WD_CONF:-/etc/goose-watchdog}"
+IDLE_MIN=$(cat "$CONF/idle_minutes")
+MID=$(cat "$CONF/machine_id")
+UP=$(cut -d. -f1 /proc/uptime)
+[ "$UP" -lt $((IDLE_MIN * 60)) ] && exit 0        # just booted: give it a full idle window first
+REQ='POST +"/(api/(chat|generate|embed|embeddings)|v1/(chat/completions|completions|embeddings))'
+if journalctl -u ollama --since "-${IDLE_MIN}min" --no-pager -o cat 2>/dev/null | grep -qE "$REQ"; then
+  exit 0
+fi
+logger -t goose-watchdog "no requests for ${IDLE_MIN} min: deleting machine $MID"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X DELETE -H @"$CONF/auth_header" \
+  "https://api.paperspace.com/v1/machines/$MID")
+case "$CODE" in
+  2*) logger -t goose-watchdog "delete accepted (HTTP $CODE)" ;;
+  *)  logger -t goose-watchdog "delete failed (HTTP $CODE): powering off to stop GPU billing"; systemctl poweroff ;;
+esac
+'''
+
+WATCHDOG_UNITS = '''[Unit]
+Description=goose-setup-kit: delete this machine when the model is idle
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/goose-idle-watchdog
+===TIMER===
+[Unit]
+Description=goose-setup-kit: idle check every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+'''
+
+
+def install_idle_watchdog(a, mid, idle_hours):
+    """Root-only watchdog on the machine. The Paperspace key travels in the SSH stdin, never in argv."""
+    key = cred_read(PS_CRED)
+    if not re.fullmatch(r"[A-Za-z0-9._-]{16,200}", key or "") or not re.fullmatch(r"[A-Za-z0-9]{4,40}", mid):
+        fail("нет ключа Paperspace или неверный id машины — сторож не установлен")
+    service, timer = WATCHDOG_UNITS.split("===TIMER===\n")
+    installer = "\n".join([
+        "set -e; umask 077",
+        "install -d -m 700 /etc/goose-watchdog",
+        f"echo '{int(float(idle_hours) * 60)}' > /etc/goose-watchdog/idle_minutes",
+        f"echo '{mid}' > /etc/goose-watchdog/machine_id",
+        "cat > /etc/goose-watchdog/auth_header <<'GWKEY'", f"Authorization: Bearer {key}", "GWKEY",
+        "chmod 600 /etc/goose-watchdog/*",
+        "cat > /usr/local/sbin/goose-idle-watchdog <<'GWSH'", WATCHDOG_SH.rstrip("\n"), "GWSH",
+        "chmod 700 /usr/local/sbin/goose-idle-watchdog",
+        "umask 022",
+        "cat > /etc/systemd/system/goose-watchdog.service <<'GWUNIT'", service.rstrip("\n"), "GWUNIT",
+        "cat > /etc/systemd/system/goose-watchdog.timer <<'GWUNIT'", timer.rstrip("\n"), "GWUNIT",
+        "systemctl daemon-reload && systemctl enable --now goose-watchdog.timer >/dev/null 2>&1",
+        "systemctl is-active goose-watchdog.timer", ""])
+    prefix, pw = remote_root_prefix(a)
+    r = ssh(a, f"{prefix}bash -s", check=False, timeout=120,
+            stdin=((pw + "\n") if pw else "") + installer)
+    del key, installer, pw
+    if r.returncode != 0 or "active" not in r.stdout:
+        warn.append("Сторож простоя НЕ установлен — машину придётся удалить вручную. " + (r.stderr or "").strip()[-300:])
+        return False
+    log.append(f"сторож: машина удалит себя после {idle_hours} ч без запросов к модели")
+    return True
 
 
 def ps_action(action, mid):
@@ -705,6 +779,7 @@ def main():
     p.add_argument("--region", default="ny2", choices=["ny2", "ca1", "ams1"])
     p.add_argument("--auto-shutdown", default="8", choices=["1", "8", "24", "168"])
     p.add_argument("--machine-type", default="auto")
+    p.add_argument("--idle-delete", default="2", choices=["1", "2", "4", "8", "off"])
     p.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     p.add_argument("--connect", default="no", choices=["yes", "no"])
     p.add_argument("--usage-tools", default="no", choices=["yes", "no"])
